@@ -11,8 +11,8 @@
 ## DOCUMENTATION:
 {
   SCRIPT_NAME=sumdir
-  SCRIPT_VERSION=0.3.8
-  SCRIPT_MODIFIED=2026-11-04
+  SCRIPT_VERSION=0.3.9
+  SCRIPT_MODIFIED=2026-11-13
   SCRIPT_USAGE="${0##*/} [OPTIONS] [PATH...]"
   SCRIPT_EXAMPLE_COLUMNS=(script description)
   SCRIPT_EXAMPLES=()
@@ -22,7 +22,7 @@
   HEADER_IGNORE_STATEMENT="Metadata follows file paths, separated by: "
   HEADER_IGNORE_TAB_LABEL='Tab character "\t"'
 
-  showHelp() {
+  help_sumdir() {
     echo "USAGE: $SCRIPT_USAGE";
     echo "PURPOSE: $SCRIPT_PURPOSE";
     echo
@@ -39,10 +39,10 @@
       "    'sha256', 'b2', 'sha256e' (alias 'annex')."
       "    env: SUMDIR_ALGORITHM."
       ""
-      "-r                "
+      "-r"
       "    Recurse into directory. env: SUMDIR_SHOULD_RECURSE"
       ""
-      "-L                "
+      "-L"
       "    Dereference (follow) symlinks. env: SUMDIR_SHOULD_DEREFERENCE"
       ""
       "-1, --single"
@@ -55,7 +55,7 @@
       "    See 'TEMPLATES' below for substitution patterns."
       "    env: SUMDIR_OUTPUT_FILE_TEMPLATE"
       ""
-      "-l                "
+      "-l"
       "    hostname and PWD in output SUMFILE."
       "    Affected by -L."
       "    env: SUMDIR_SHOULD_INCLUDE_LOCATION_IN_OUTPUT"
@@ -68,9 +68,10 @@
       "    Set format for timestamp (per GNU coreutils date)."
       "    env: SUMDIR_DATE_FORMAT"
       ""
-      "-v, --verbose[=N]  "
-      "    Increase the detail of the info output to STDERR."
+      "-v, --verbose N"
+      "    Show more detailed output to STDERR."
       "    env: SUMDIR_VERBOSE"
+      "    NOTE: -v doesn't take a parameter, only --verbose."
       ""
       "-x, --exclude PATTERN"
       "    Exclude files by name, via \`find \\! -name PATTERN\`."
@@ -81,7 +82,7 @@
       "    usually of form '*PATTERN*'."
       "    env: SUMDIR_LIST_EXCLUDE_PATH"
       ""
-      "--length N        "
+      "--length N"
       "    (b2sum only) Set the length of the digest hash in bits."
       "    Hashes appear 1/4 this length in hexadecimal"
       "     (e.g --length 128 yields a has 32 characters long)."
@@ -105,9 +106,10 @@
       ""
       "--"
       "    After this, all further arguments are passed directly to 'find'."
-      ""
-      "--bk"
-      "    Same as -f '${OPT_OUTPUT_FILE_TEMPLATE_BK}'"
+      "    Some 'find' options may be used before '--':"
+      "      {-name,-iname,-path,-ipath} PATTERN,"
+      "      -o, \\(, \\), \\!"
+      "    In order to use the '-o' argument, precede with '--'"
       ""
       "--version"
       "    Output version information"
@@ -128,7 +130,7 @@
       " '%d' or '{}'  =>  Datetime as formatted by -f"
       " '%a'  =>  Algorithm ('sha256', 'b2', …)"
       " '%A'  =>  Algorithm uppercase ('SHA256', 'B2', …)"
-      " "
+      ""
       ""
       "ENVIRONMENT VARIABLES"
       " *_SHOULD_* options expect 'true' or 'false' values."
@@ -170,47 +172,59 @@
 ## APPLICATION:
 {
   main() {
-    local inputDirectories=() userArg;
+    local mode=sum inputDirectories=() userFindArgs=(); warnings=();
 
     setOptsFromEnvAndDefaults;
 
     while [[ $# -gt 0 ]]; do
       case "$1" in
-        --) shift; inputDirectories+=("$@"); shift $#; break;;
-        --bk) opt_output_file_template="$OPT_OUTPUT_FILE_TEMPLATE_BK";;
-        --length) opt_list_b2_opts+=(--length $2); shift;;
-        --no-key-refs) opt_should_handle_key_refs=false;;
-        --time) opt_include_time=true;;
-        --verbose=*) opt_verbose=${1#*=};;
+        --) shift; userFindArgs+=("$@"); shift $#; break;;
         -1|--single) opt_should_single_hash_file=true;;
         -a) opt_algorithm="$2"; shift;;
         -d) opt_column_sep="$2"; shift;;
+        -D|--dir) inputDirectories+=("$2"); shift;;
         -f|--dateformat) opt_date_format="$2"; shift;;
-        -h|--help|help) showHelp | less; exit;;
         -L) opt_should_dereference=true;;
         -l) opt_should_include_location_in_output=true;;
-        -o|--out) opt_output_file_template="$2"; shift;;
-        -q|--quiet) opt_verbose=-1;;
+        --length) opt_list_b2_opts+=(--length $2); shift;;
+        --no-key-refs) opt_should_handle_key_refs=false;;
+        -O|--out) opt_output_file_template="$2"; shift;;
         -r) opt_should_recurse=true;;
+        --time) opt_include_time=true;;
+        -z|--tz) opt_timezone="$2"; shift;;
+
+        -name|-iname|-path|-ipath) userFindArgs+=("$1" "$2"); shift;;
+        -o|\(|\)|\!) userFindArgs+=("$1");;
+        -x|--exclude) opt_list_exclude_name+=("$2"); shift;;
+        -X|--exclude-path) opt_list_exclude_path+=("$2"); shift;;
+
+        -h|--help|help) mode=help;;
         -vv) let opt_verbose+=2;;
         -vvv) let opt_verbose+=3;;
         -v|--verbose) let opt_verbose++;;
-        -x|--exclude) opt_list_exclude_name+=("$2"); shift;;
-        -X|--exclude-path) opt_list_exclude_path+=("$2"); shift;;
-        -z|--tz) opt_timezone="$2"; shift;;
-        --version)
-          if loglevel 1; then
-            echo "$(basename "$0") version ${SCRIPT_VERSION} (${SCRIPT_MODIFIED})"
-          else
-            echo "${SCRIPT_VERSION}"
-          fi
-          exit;;
+        --verbose=*) opt_verbose=${1#*=}; warnings+=("The '--verbose=N' form is deprecated. Please use '--verbose N', instead.");; # DEPRECATED 2026-11-13
+        --verbose) opt_verbose=$2; shift;;
+        -q|--quiet) opt_verbose=-1;;
+        --version) mode=version;;
+
         *) inputDirectories+=("$1");;
       esac
       shift;
     done
     feedback 1 "(Verbose output level: ${opt_verbose})";
     export opt_verbose;
+
+    case $mode in
+      help) help_sumdir | less; exit;;
+      version) 
+        if loglevel 1; then
+          echo "$(basename "$0") version ${SCRIPT_VERSION} (${SCRIPT_MODIFIED})"
+        else
+          echo "${SCRIPT_VERSION}"
+        fi
+        exit
+        ;;
+    esac
 
     initializeSumCommand;
     initializeJobExecutor;
@@ -291,6 +305,9 @@
         for pattern in "${opt_list_exclude_name[@]}"; do
           findArgs+=(\! -name "$pattern");
         done
+      fi
+      if [[ ${#userFindArgs[@]} -gt 0 ]]; then
+        findArgs+=("${userFindArgs[@]}");
       fi
       if [[ $opt_include_time == true ]]; then
         FIND_PRINTF_FORMAT_TIMESTAMP='%T@'
@@ -697,7 +714,6 @@
   DEFAULT_VERBOSE=0;
   SCRIPT_NAME="${0##*/}";
   CALL_ARGS=("$@");
-  OPT_OUTPUT_FILE_TEMPLATE_BK='%d..%ASUM';
   OPT_VAR_NAMES=(
   opt_algorithm
   opt_column_sep
