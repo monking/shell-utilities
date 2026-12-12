@@ -50,7 +50,7 @@
       "    (trash-cli, falls back to rm). Only this directory, even"
       "    with -r. env: SUMDIR_SHOULD_SINGLE_HASH_FILE"
       ""
-      "-o, --out TEMPLATE"
+      "-O, --out TEMPLATE"
       "    Output file name template, or '-' to print to STDOUT."
       "    See 'TEMPLATES' below for substitution patterns."
       "    env: SUMDIR_OUTPUT_FILE_TEMPLATE"
