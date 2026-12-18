@@ -1,0 +1,3 @@
+2026-12-18 If outputPath is known, use relative path to media.  uuid:cd37e7e7-9b83-4899-b6ed-08dd80b26c7a
+2026-12-18 Give user more feedback about what changes the script has made.  uuid:e57d5a85-3ae9-414d-ab6f-45724f8687f6
+x 2026-12-18 2026-12-18 Is it possible to store file size and sha256 sum in the metadata row for a playlist entry? This could aid in finding a file if its name has changed.  uuid:a7f6527d-830e-4700-915f-71937d7ee1f5 | Possibly, after the duration, before a `,` comma, key="value" fields can be defined -- source <https://playlistm3u.com/m3u/extinf/>. | Yes! That metadata doesn't break playback in mpv, anyway.

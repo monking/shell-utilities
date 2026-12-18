@@ -1,0 +1,425 @@
+#!/usr/bin/env python
+
+about = {
+    "version": "0.0.2",
+    "dateModified": "2026-12-18",
+    "summary": "Rebuild an M3U8 playlist: add metadata, find missing files.",
+    "uuid": "60fc2fcb-0c99-4cc8-a0e7-4a894864fce8",
+    "dateCreated": "2026-10-07T14:34:03Z",
+    "name": "playlist-repair",
+    "status": "DRAFT"
+    }
+
+import sys
+import argparse
+import subprocess
+import re
+import io
+import os
+import os.path
+import json
+
+def playlistRepairInterface():
+    parser = argparse.ArgumentParser(
+            description=about["summary"],
+            #formatter_class=argparse.RawDescriptionHelpFormatter,
+            )
+
+    parser.add_argument('inputPath',
+                        default='-',
+                        metavar='INPUT',
+                        nargs='?',
+                        help="Path to a playlist file, or '-' for STDIN. (default: %(default)s)")
+
+    parser.add_argument('outputPath',
+                        default='-',
+                        metavar='OUTPUT',
+                        nargs='?',
+                        help="Path to write to, or '-' for STDOUT. (default: %(default)s)")
+
+    parser.add_argument('-w',
+                        '--write',
+                        default=False,
+                        action=argparse.BooleanOptionalAction,
+                        help="Write changes to input file, if no output file is specified. (default: %(default)s)")
+
+    parser.add_argument('-f',
+                        '--find',
+                        metavar='SEARCH_LOCATION',
+                        default=False,
+                        #action=argparse.BooleanOptionalAction,
+                        #const=True,
+                        nargs=1,
+                        help="Look for files with the same name (or size + sha256 sum, if present in EXTINF) in the SEARCH_LOCATION. (default: %(default)s)")
+
+    parser.add_argument('-d',
+                        '--drop',
+                        default=False,
+                        action=argparse.BooleanOptionalAction,
+                        help="Drop missing files from the playlist. (default: %(default)s)")
+
+    parser.add_argument('-m',
+                        '--meta',
+                        default=False,
+                        action=argparse.BooleanOptionalAction,
+                        help="Gather metadata (duration and title) from media files. (default: %(default)s)")
+
+    parser.add_argument('--sum',
+                        default=False,
+                        action=argparse.BooleanOptionalAction,
+                        help="Include size and sha256 sum in metadata. Implies --meta. (default: %(default)s)")
+
+    parser.add_argument('-r',
+                        '--relative',
+                        default=True,
+                        action=argparse.BooleanOptionalAction,
+                        help="Use relative paths from the playlist to the media files. (default: %(default)s)")
+
+    parser.add_argument('-i',
+                        '--input',
+                        dest='inputFormat',
+                        metavar='FORMAT',
+                        choices=['json','m3u8'],
+                        default='m3u8',
+                        help='Input format: %(choices)s; default: %(default)s')
+
+    parser.add_argument('-o',
+                        '--output',
+                        dest='outputFormat',
+                        metavar='FORMAT',
+                        choices=['json','m3u8'],
+                        default='m3u8',
+                        help='Output format: %(choices)s; default: %(default)s')
+
+    parser.add_argument('-q',
+                        '--quiet',
+                        default=False,
+                        action='store_true',
+                        help="Show less info.")
+
+    parser.add_argument('-D',
+                        '--debug',
+                        default=False,
+                        action=argparse.BooleanOptionalAction,
+                        help="Output information for debugging. Currently prints args and exits.")
+
+    parser.add_argument('-V',
+                        '--version',
+                        default=False,
+                        action='store_true',
+                        help="Output version information")
+
+    args = parser.parse_args()
+
+    if args.debug:
+        print(args, file=sys.stderr)
+
+    if args.version:
+        versionString = about["name"]+" version "+about["version"]+" ("+about["dateModified"]
+        if about["status"]:
+        	versionString += ", "+about["status"]
+        versionString += ")"
+        print(versionString, file=sys.stderr)
+        return
+
+    outputPath = '-'
+    if args.outputPath != '-':
+        outputPath = args.outputPath
+    elif args.write:
+        outputPath = args.inputPath
+
+    if outputPath != '-' and not args.quiet:
+        print('# Writing output to: '+outputPath, file=sys.stderr)
+
+    inputPlaylistLines = readFileLines(args.inputPath)
+
+    if args.inputFormat == 'json':
+        entries = json.loads("\n".join(inputPlaylistLines))
+    else:
+        entries = parseM3u(inputPlaylistLines, debug=args.debug)
+
+    origPathsCount = countEntryPaths(entries)
+    numFound = 0
+    numDropped = 0
+    numPresent = 0
+
+    entryIndex = -1
+    for entry in entries:
+        entryIndex += 1
+
+        if isinstance(entry, str):
+            continue
+
+        if not "path" in entry:
+            continue
+
+        entry["present"] = os.access(entry["path"], os.R_OK)
+
+        if entry["present"]:
+            continue
+
+        if args.find:
+            ( entry, present ) = findEntryFile(entry,
+                                                  startingPoint=(args.find),
+                                                  debug=args.debug)
+            entry["present"] = present
+            entries[entryIndex] = entry
+
+    if args.drop:
+        entries = list(filter(
+                lambda entry:
+                    isinstance(entry, str) \
+                        or not "present" in entry \
+                        or entry["present"],
+                entries
+                ))
+        newPathsCount = countEntryPaths(entries)
+        if not args.quiet:
+            print("# Removed "+str(origPathsCount - newPathsCount)+" missing files from the playlist.", file=sys.stderr)
+
+    if args.meta or args.sum:
+        entries = updateListMetadata(entries, quiet=args.quiet, debug=args.debug, shouldSum=args.sum)
+
+    if args.outputFormat == 'json':
+        outputText = json.dumps(entries, indent='  ')
+    else:
+        outputPlaylistLines = generateM3u(entries, quiet=args.quiet, debug=args.debug)
+        outputText = "\n".join(outputPlaylistLines)
+
+    if outputPath != '-':
+        file = open(outputPath, 'w')
+        file.write(outputText)
+        file.close()
+    else:
+        print(outputText)
+
+def readFileLines(path):
+    file = sys.stdin if path == '-' else open(path, 'r')
+    lines = []
+    line = file.readline()
+    while line:
+        lines.append(line)
+        line = file.readline()
+    file.close()
+    return lines
+
+def parseM3u(lines, debug=False):
+    entries = []
+    buildingEntry = {}
+    if debug:
+        buildingEntry["lines"] = []
+    lineNumber = 0
+    for line in lines:
+        origLine = line
+        line = line.lstrip(" \ufeff").rstrip("\n")
+        lineNumber += 1
+
+        if len(line) == 0:
+            entries.append('')
+            continue
+
+        elif line[0] == '#':
+            commentSegments = line[1:].partition(':')
+
+            if len(commentSegments) == 3 and commentSegments[0] == 'EXTINF':
+                buildingEntry = {}
+                if debug:
+                    buildingEntry["lines"] = [origLine]
+                    if not "line" in buildingEntry:
+                        buildingEntry["line"] = lineNumber
+                info = commentSegments[2].partition(',')
+                infoParams = info[0].partition(' ')
+
+                duration = int(float(infoParams[0]))
+
+                if duration != -1:
+                    buildingEntry["duration"] = duration
+                
+                if len(infoParams) > 2:
+                    matches = re.findall(r'(\w+)="([^"]+)"', infoParams[2])
+                    buildingEntry.update(dict(matches))
+
+                if len(info) > 1:
+                    buildingEntry["title"] = info[len(info)-1]
+            else:
+                entries.append(line)
+
+        else:
+            buildingEntry["path"] = line
+            if debug:
+                if not "lines" in buildingEntry:
+                    buildingEntry["lines"] = []
+                buildingEntry["lines"].append(line)
+                if not "line" in buildingEntry:
+                    buildingEntry["line"] = lineNumber
+            entries.append(buildingEntry)
+            buildingEntry = {}
+        
+    return entries
+
+def countEntryPaths(entries):
+    count = 0
+    for entry in entries:
+        if not "path" in entry:
+            continue
+        count += 1
+    return count
+
+def generateM3u(entries, quiet=False, debug=False):
+    lines = []
+
+    if len(entries) == 0 or entries[0] != '#EXTM3U':
+        lines.append('#EXTM3U')
+
+    for entry in entries:
+        if isinstance(entry, str):
+            lines.append(entry)
+            continue
+        elif not "path" in entry:
+            lines.append("#"+json.dumps(entry))
+            continue
+
+        if ("title" in entry) or ("duration" in entry) or ("size" in entry) or ("sha256" in entry):
+            metaLine = "#EXTINF:"
+
+            metaPrefix = str( entry["duration"] if "duration" in entry else -1 )
+
+            if "size" in entry:
+                metaPrefix += ' size="'+str(entry["size"])+'"'
+
+            if "sha256" in entry:
+                metaPrefix += ' sha256="'+entry["sha256"]+'"'
+
+            metaLine += str(metaPrefix)+","
+
+            if "title" in entry:
+                metaLine += str(entry["title"])
+            lines.append(metaLine)
+
+        lines.append(entry["path"])
+
+    return lines
+
+def findEntryFile(entry, startingPoint='.', optionString='', debug=False, ext=True):
+    findCommand = ['find']
+    findCommand.extend(['-L']) # TODO parameterize
+    if startingPoint:
+        findCommand.extend(startingPoint)
+    else:
+        findCommand.append(os.environ['PWD'])
+
+    if optionString:
+        findCommand.extend(splitOptionString(optionString))
+
+    name = getNameFromPath(entry["path"], ext=ext)
+    nameEscaped = re.sub(r'([\[\]*?])', r'\\\1', name)
+    findCommand.extend(['-name', nameEscaped])
+
+    if "size" in entry and "sha256" in entry:
+        findCommand.extend(['-o', '('])
+        findCommand.extend(['-size', entry["size"]+'c'])
+        checksumShellScript = '[ "$(sha256sum "$1" | cut -d" " -f1)" = "$2" ]'
+        findCommand.extend(['-exec', 'sh', '-c', checksumShellScript, 'sh', '{}', entry["sha256"], ';'])
+        findCommand.extend([')'])
+
+    findCommand.extend(['-print', '-quit']) # stop after first match
+
+    result = subprocess.run(findCommand, capture_output=True, text=True)
+
+    present = False
+    if result.stdout:
+        entry['path'] = result.stdout.rstrip("\n")
+        present = True
+
+    if debug:
+        entry["find"] = {"stdout": result.stdout, "command": findCommand, "status": result.returncode}
+        print(entry, file=sys.stderr)
+
+    return ( entry, present )
+
+def splitOptionString(optionString):
+    return re.findall(r"\"[^\"]*\"|'[^']*'|\S+", optionString)
+
+def getNameFromPath(path, ext=True):
+    basename = os.path.basename(path)
+    return basename if ext else os.path.splitext(basename)[0]
+
+def updateListMetadata(entries, shouldSum=False, quiet=False, debug=False):
+    pathNumber = 0
+    pathCount = countEntryPaths(entries)
+    statusPrefix = '# Getting file metadata: '
+    newEntries = []
+
+    for entry in entries:
+        if type(entry) == dict and "path" in entry:
+            pathNumber += 1
+
+            # NOTE: "drop" option will already have been applied, so keep entries regardless of file presence.
+            if entry["present"]:
+                if not quiet:
+                    print("\r"+statusPrefix+str(pathNumber)+"/"+str(pathCount), end='', flush=True, file=sys.stderr)
+
+                if not ( "title" in entry and "duration" in entry ):
+                    fileMeta = getMetadata(entry["path"])
+
+                    nameFromPath = getNameFromPath(entry["path"])
+
+                    if not "title" in entry or entry["title"] == nameFromPath:
+                        if "title" in fileMeta:
+                            entry["title"] = fileMeta["title"]
+                        elif "title" in entry:
+                            del entry["title"]
+
+                    if ( not "duration" in entry or entry["duration"] == -1 ) and "duration" in fileMeta:
+                        timecodeMatch = re.search("^[0-9:.]+", fileMeta["duration"])
+                        if timecodeMatch:
+                            entry["duration"] = int(float(secondsFromTimecode(timecodeMatch.group())))
+
+                if shouldSum and not ( "size" in entry and "sha256" in entry ):
+                    fileStat = os.stat(entry["path"])
+                    entry["size"] = int(fileStat.st_size)
+                    sumCommand = ['sha256sum', entry["path"]]
+                    sumResult = subprocess.run(sumCommand, capture_output=True, text=True)
+                    if sumResult.returncode == 0:
+                        entry["sha256"] = sumResult.stdout.split(' ')[0]
+
+        newEntries.append(entry)
+
+    if not quiet:
+        print('', file=sys.stderr) # newline
+
+    return newEntries
+
+def getMetadata(path):
+    metadata = {}
+    result = subprocess.run(["ffprobe", path], capture_output=True, text=True)
+    lines = result.stderr.split("\n")
+    for line in lines:
+        kv = line.partition(":")
+        if len(kv) != 3:
+            continue
+        key = kv[0].strip().lower()
+        value = kv[2].strip()
+        if not key in metadata and key and value: # prefer earlier definitions
+            metadata[key] = value
+    return metadata
+
+def secondsFromTimecode(timecode):
+    # uuid: 444916e0-e9d9-4297-a06c-5b0ab28f3997
+    seconds = 0
+    factors = [1, 60, 60, 24]
+    segments = timecode.split(':')
+    segments.reverse()
+    magnitude = 1
+    i = -1
+    for segment in segments:
+        i += 1
+        magnitude *= factors[i]
+        seconds += float(segment) * magnitude
+    return seconds
+
+'''
+If calling directly as a script:
+'''
+if __name__ == '__main__':
+    sys.exit(playlistRepairInterface())
